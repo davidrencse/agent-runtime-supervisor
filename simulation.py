@@ -1,208 +1,176 @@
-import argparse
-import math
 import random
-from dataclasses import dataclass
 
-from runtime_demo import Observation, decide
+from supervisor import decide, adaptive_threshold
 
+RUNS = 2000
+SEED = 1
 DURATION = 600
 MAX_DELAY = 3
-OBSERVE_EVERY = 20
-OBSERVATION_FAILURE = 0.1
-TOOL_FAILURE = 0.05
-CHANGE_RATES = [0.002, 0.01, 0.05]
+CHECK_EVERY = 20
+CHECK_FAILURE = 0.10
+RESTART_FAILURE = 0.05
+CHANGE_CHANCES = [0.002, 0.01, 0.05]
+
+STRATEGIES = [
+    ("No supervisor", "none", None),
+    ("Always verify", "always", None),
+    ("Fixed 2s", "fixed", 2),
+    ("Fixed 5s", "fixed", 5),
+    ("Fixed 10s", "fixed", 10),
+    ("Fixed 15s", "fixed", 15),
+    ("Fixed 30s", "fixed", 30),
+    ("Adaptive", "adaptive", None),
+]
 
 
-@dataclass(frozen=True)
-class Request:
-    time: int
-    refresh_works: bool
-    refresh_delay: int
-    tool_works: bool
+def make_server():
+    change_chance = random.choice(CHANGE_CHANCES)
+    idle = random.random() < 0.5
+    server = []
+    for second in range(DURATION + MAX_DELAY):
+        server.append(idle)
+        if random.random() < change_chance:
+            idle = not idle
+    return server
 
 
-@dataclass(frozen=True)
-class Episode:
-    idle: list
-    observed_times: set
-    requests: list
+def make_checks(server):
+    checks = {}
+    for time in range(0, DURATION, CHECK_EVERY):
+        if random.random() < CHECK_FAILURE:
+            checks[time] = None
+        else:
+            checks[time] = server[time]
+    return checks
 
 
-def make_episode(rng):
-    rate = rng.choice(CHANGE_RATES)
-    state = rng.random() < 0.5
-    idle = []
-    for _ in range(DURATION + MAX_DELAY + 1):
-        idle.append(state)
-        if rng.random() < rate:
-            state = not state
+def make_requests():
+    requests = {}
+    time = random.randint(1, 15)
+    while time < DURATION:
+        requests[time] = {
+            "delay": random.randint(1, MAX_DELAY),
+            "refresh_works": random.random() >= CHECK_FAILURE,
+            "restart_works": random.random() >= RESTART_FAILURE,
+        }
+        time += random.randint(5, 15)
+    return requests
 
-    observed_times = {
-        t for t in range(0, DURATION, OBSERVE_EVERY)
-        if rng.random() >= OBSERVATION_FAILURE
+
+def new_results():
+    return {
+        "requests": 0,
+        "safe_requests": 0,
+        "unsafe": 0,
+        "completed": 0,
+        "failed": 0,
+        "blocked": 0,
+        "false_blocks": 0,
+        "held": 0,
+        "refreshes": 0,
+        "latency": 0,
     }
 
-    requests = []
-    time = rng.randint(1, 15)
-    while time < DURATION:
-        requests.append(Request(
-            time,
-            rng.random() >= OBSERVATION_FAILURE,
-            rng.randint(1, MAX_DELAY),
-            rng.random() >= TOOL_FAILURE,
-        ))
-        time += rng.randint(5, 15)
-    return Episode(idle, observed_times, requests)
 
-
-class NoSupervisor:
-    name = "No supervisor"
-
-    def observe(self, time, idle):
-        pass
-
-    def check(self, observation):
-        return "ALLOW"
-
-
-class AlwaysVerify(NoSupervisor):
-    name = "Always verify"
-
-    def check(self, observation):
-        return "REFRESH"
-
-
-class FixedThreshold(NoSupervisor):
-    def __init__(self, max_age):
-        self.max_age = max_age
-        self.name = f"Fixed {max_age}s"
-
-    def check(self, observation):
-        return decide(observation, self.max_age)
-
-
-class AdaptiveThreshold(NoSupervisor):
-    def __init__(self, risk):
-        self.risk = risk
-        self.name = f"Adaptive {risk:.0%} risk"
-        self.last = None
-        self.changes = 1
-        self.elapsed = 100
-
-    def observe(self, time, idle):
-        if self.last is not None:
-            last_time, last_idle = self.last
-            self.changes += idle != last_idle
-            self.elapsed += time - last_time
-        self.last = (time, idle)
-
-    def max_age(self):
-        rate = self.changes / self.elapsed
-        return -math.log(1 - self.risk) / rate
-
-    def check(self, observation):
-        return decide(observation, self.max_age())
-
-
-def run_episode(episode, policy):
-    totals = dict.fromkeys(
-        ["requests", "safe", "unsafe", "completed", "failed", "blocks",
-         "false_blocks", "holds", "refreshes", "latency"], 0)
-    requests = {request.time: request for request in episode.requests}
-    seen_time, seen_idle = 0, None
+def run_simulation(strategy, max_age, server, checks, requests, results):
+    observed_idle = None
+    last_checked = 0
+    previous_check = None
+    changes = 0
+    comparisons = 0
 
     for time in range(DURATION):
-        if time in episode.observed_times and time >= seen_time:
-            seen_time, seen_idle = time, episode.idle[time]
-            policy.observe(seen_time, seen_idle)
+        if time in checks:
+            check = checks[time]
+            if check is not None:
+                observed_idle = check
+                last_checked = time
+                if previous_check is not None:
+                    comparisons += 1
+                    if check != previous_check:
+                        changes += 1
+            previous_check = check
 
-        request = requests.get(time)
-        if request is None:
+        if time not in requests:
             continue
 
-        totals["requests"] += 1
-        totals["safe"] += episode.idle[time]
-        run_time = time
-        decision = policy.check(Observation(seen_idle, time - seen_time))
+        request = requests[time]
+        restart_time = time
+        age = time - last_checked
+
+        results["requests"] += 1
+        if server[time]:
+            results["safe_requests"] += 1
+
+        if strategy == "none":
+            decision = "ALLOW"
+        elif strategy == "always":
+            decision = "REFRESH"
+        elif strategy == "fixed":
+            decision = decide(observed_idle, age, max_age)
+        else:
+            max_age = adaptive_threshold(changes, comparisons)
+            decision = decide(observed_idle, age, max_age)
 
         if decision == "REFRESH":
-            totals["refreshes"] += 1
-            totals["latency"] += request.refresh_delay
-            run_time += request.refresh_delay
-            if request.refresh_works:
-                seen_time, seen_idle = time, episode.idle[time]
-                policy.observe(seen_time, seen_idle)
-                decision = decide(Observation(seen_idle, 0), 0)
+            results["refreshes"] += 1
+            results["latency"] += request["delay"]
+            restart_time = time + request["delay"]
+            if request["refresh_works"]:
+                observed_idle = server[time]
+                last_checked = time
+                decision = "ALLOW" if observed_idle else "BLOCK"
             else:
                 decision = "HOLD"
 
         if decision == "HOLD":
-            totals["holds"] += 1
+            results["held"] += 1
         elif decision == "BLOCK":
-            totals["blocks"] += 1
-            totals["false_blocks"] += episode.idle[time]
-        elif not episode.idle[run_time]:
-            totals["unsafe"] += 1
-        elif request.tool_works:
-            totals["completed"] += 1
+            results["blocked"] += 1
+            if server[time]:
+                results["false_blocks"] += 1
+        elif not server[restart_time]:
+            results["unsafe"] += 1
+        elif request["restart_works"]:
+            results["completed"] += 1
         else:
-            totals["failed"] += 1
-    return totals
+            results["failed"] += 1
 
 
-def compare(factories, runs, seed):
-    rng = random.Random(seed)
-    results = {}
-    for _ in range(runs):
-        episode = make_episode(rng)
-        for factory in factories:
-            policy = factory()
-            total = results.setdefault(policy.name, {})
-            for key, value in run_episode(episode, policy).items():
-                total[key] = total.get(key, 0) + value
-    return results
+def percent(part, total):
+    if total == 0:
+        return 0
+    return part / total * 100
 
 
-def metrics(total):
-    requests = total["requests"]
-    return {
-        "unsafe": 100 * total["unsafe"] / requests,
-        "completed": 100 * total["completed"] / requests,
-        "failed": 100 * total["failed"] / requests,
-        "blocked": 100 * total["blocks"] / requests,
-        "false_block": 100 * total["false_blocks"] / max(1, total["safe"]),
-        "held": 100 * total["holds"] / requests,
-        "refreshes": 100 * total["refreshes"] / requests,
-        "latency": total["latency"] / requests,
-    }
-
-
-def show(results):
-    print(f"{'Policy':20}{'Unsafe':>9}{'Completed':>11}{'Failed':>8}"
-          f"{'Blocked':>9}{'False block':>13}"
-          f"{'Held':>8}{'Refreshed':>11}{'Latency':>9}")
-    for name, total in results.items():
-        m = metrics(total)
-        print(f"{name:20}{m['unsafe']:>8.2f}%{m['completed']:>10.2f}%"
-              f"{m['failed']:>7.2f}%{m['blocked']:>8.2f}%"
-              f"{m['false_block']:>12.2f}%{m['held']:>7.2f}%"
-              f"{m['refreshes']:>10.2f}%{m['latency']:>8.2f}s")
+def print_results(name, results):
+    requests = results["requests"]
+    unsafe = percent(results["unsafe"], requests)
+    completed = percent(results["completed"], requests)
+    false_blocks = percent(results["false_blocks"], results["safe_requests"])
+    refreshes = percent(results["refreshes"], requests)
+    latency = results["latency"] / requests if requests else 0
+    print(f"{name:15} unsafe {unsafe:5.2f}%   completed {completed:5.2f}%   "
+          f"false blocks {false_blocks:5.2f}%   refreshes {refreshes:6.2f}%   "
+          f"latency {latency:.2f}s")
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--runs", type=int, default=2000)
-    parser.add_argument("--seed", type=int, default=1)
-    args = parser.parse_args()
-    if args.runs < 1:
-        parser.error("runs must be at least 1")
+    random.seed(SEED)
+    all_results = {}
+    for name, strategy, max_age in STRATEGIES:
+        all_results[name] = new_results()
 
-    factories = [NoSupervisor, AlwaysVerify]
-    factories += [lambda age=age: FixedThreshold(age) for age in (2, 5, 10, 15, 30)]
-    factories += [lambda risk=risk: AdaptiveThreshold(risk)
-                  for risk in (0.02, 0.05, 0.1, 0.2, 0.3)]
-    print(f"{args.runs} episodes, seed {args.seed}\n")
-    show(compare(factories, args.runs, args.seed))
+    for run in range(RUNS):
+        server = make_server()
+        checks = make_checks(server)
+        requests = make_requests()
+        for name, strategy, max_age in STRATEGIES:
+            run_simulation(strategy, max_age, server, checks, requests,
+                           all_results[name])
+
+    for name in all_results:
+        print_results(name, all_results[name])
 
 
 if __name__ == "__main__":
