@@ -1,5 +1,6 @@
 import json
 import random
+import urllib.error
 import urllib.request
 
 from simulation import (make_server, make_checks, make_requests, new_results,
@@ -99,4 +100,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except urllib.error.HTTPError:
+        print("Ollama could not run the model. Try: ollama pull", MODEL)
+    except urllib.error.URLError:
+        print("Could not connect to Ollama. Open it and try again.")
